@@ -54,6 +54,8 @@ svg{display:block}
 .drift{animation:drift 14s ease-in-out infinite alternate}
 .drift2{animation:drift 19s ease-in-out infinite alternate-reverse}
 @keyframes drift{to{transform:translateX(16px)}}
+.sails{transform-box:fill-box;transform-origin:center;animation:spin 12s linear infinite}
+#p1.windy .sails{animation-duration:4s}
 #fx{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 #cap{position:absolute;left:9px;top:9px;max-width:calc(100% - 160px);display:flex;align-items:center;gap:6px;padding:4px 9px 4px 7px;background:var(--yellow);border:2.5px solid var(--ink);font-weight:700;font-size:14px;letter-spacing:.03em;text-transform:uppercase;transform:rotate(-1.2deg);box-shadow:2px 2px 0 var(--ink)}
 #cap span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -201,7 +203,7 @@ svg{display:block}
 
     <div class="credits">
       Radar: <a href="https://dataplatform.knmi.nl/dataset/radar-forecast-2-0" target="_blank" rel="noopener">KNMI nowcast 5 min</a> (CC BY 4.0)<br>
-      Modelo: KNMI HARMONIE vía <a href="https://open-meteo.com" target="_blank" rel="noopener">Open-Meteo</a> (CC BY 4.0)<br>
+      Modelo: KNMI HARMONIE vía <a href="https://open-meteo.com" target="_blank" rel="noopener">Open-Meteo</a>; fuera de Países Bajos, el mejor modelo de Open-Meteo para la zona (CC BY 4.0)<br>
       Lugares: <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">© OpenStreetMap</a> · Open-Meteo Geocoding<br>
       Tipografías: Comic Neue y Bangers (SIL OFL)<br>
       Tu posición se redondea a ~1 km antes de consultar.<br>
@@ -265,6 +267,14 @@ function axisLabel(t, now) {
   return r === 60 ? (h + 1) + ' h' : r ? h + '½ h' : h + ' h';
 }
 
+/* ---------- regions ---------- */
+const inKnmiRadar = (lat, lon) => lat > 48.9 && lat < 55.97 && lon > 0 && lon < 10.86;
+function guessCC(lat, lon) {
+  if (lat > 50.7 && lat < 53.7 && lon > 3.2 && lon < 7.3) return 'nl';
+  if ((lat > 35.9 && lat < 43.9 && lon > -9.4 && lon < 4.4) || (lat > 27.5 && lat < 29.5 && lon > -18.3 && lon < -13.3)) return 'es';
+  return '';
+}
+
 /* ---------- data sources ---------- */
 async function getJSON(url, headers, ms = 9000) {
   const ctl = new AbortController();
@@ -283,6 +293,7 @@ function errText(e) {
   if (e.name === 'AbortError') return 'sin respuesta';
   if (e.message === 'nodata') return 'fuera de la zona del radar';
   if (e.message === 'stale') return 'radar desactualizado';
+  if (e.message === 'noradar') return 'no hay radar abierto aquí';
   return 'no accesible desde el navegador';
 }
 
@@ -329,11 +340,12 @@ async function knmiNowcast(lat, lon) {
   return {t0: refMs, v};
 }
 
-async function openMeteo(lat, lon) {
+async function openMeteo(lat, lon, knmi) {
   const base = 'https://api.open-meteo.com/v1/forecast?latitude=' + lat + '&longitude=' + lon +
     '&minutely_15=precipitation&hourly=precipitation&current=is_day&forecast_days=3&timeformat=unixtime&timezone=GMT';
   let j, model = 'KNMI HARMONIE';
-  try { j = await getJSON(base + '&models=knmi_seamless'); }
+  if (!knmi) { j = await getJSON(base); model = 'Open-Meteo'; }
+  else try { j = await getJSON(base + '&models=knmi_seamless'); }
   catch (e) {
     try { j = await getJSON(base.replace('minutely_15=precipitation&', '') + '&models=knmi_seamless'); }
     catch (e2) { j = await getJSON(base); model = 'Open-Meteo'; }
@@ -361,25 +373,25 @@ function geolocate() {
 }
 async function placeName(lat, lon) {
   const h = S.lastHere;
-  if (h && h.name && Math.abs(h.lat - lat) < 0.006 && Math.abs(h.lon - lon) < 0.006) return h.name;
+  if (h && h.name && h.cc != null && Math.abs(h.lat - lat) < 0.006 && Math.abs(h.lon - lon) < 0.006) return {name: h.name, cc: h.cc};
   try {
     const j = await getJSON('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=14&accept-language=es&lat=' + lat.toFixed(3) + '&lon=' + lon.toFixed(3), undefined, 6000);
     const a = j.address || {};
-    return a.suburb || a.neighbourhood || a.quarter || a.city_district || a.village || a.town || a.city || a.municipality || 'Aquí';
-  } catch (e) { return 'Aquí'; }
+    return {name: a.suburb || a.neighbourhood || a.quarter || a.city_district || a.village || a.town || a.city || a.municipality || 'Aquí', cc: (a.country_code || guessCC(lat, lon)).toLowerCase()};
+  } catch (e) { return {name: 'Aquí', cc: guessCC(lat, lon)}; }
 }
 async function resolveLocation() {
-  if (S.sel >= 0 && S.places[S.sel]) { const p = S.places[S.sel]; return {lat: p.lat, lon: p.lon, name: p.name, here: false}; }
+  if (S.sel >= 0 && S.places[S.sel]) { const p = S.places[S.sel]; return {lat: p.lat, lon: p.lon, name: p.name, here: false, cc: p.cc || guessCC(p.lat, p.lon)}; }
   try {
     const p = await geolocate();
     const lat = +p.lat.toFixed(2), lon = +p.lon.toFixed(2);
-    const name = await placeName(p.lat, p.lon);
-    S.lastHere = {lat: p.lat, lon: p.lon, name}; save();
-    return {lat, lon, name, here: true};
+    const {name, cc} = await placeName(p.lat, p.lon);
+    S.lastHere = {lat: p.lat, lon: p.lon, name, cc}; save();
+    return {lat, lon, name, here: true, cc};
   } catch (e) {
     const h = S.lastHere;
-    if (h) return {lat: +h.lat.toFixed(2), lon: +h.lon.toFixed(2), name: h.name, here: true, approx: true};
-    return Object.assign({here: true, approx: true}, AMS);
+    if (h) return {lat: +h.lat.toFixed(2), lon: +h.lon.toFixed(2), name: h.name, here: true, approx: true, cc: h.cc || guessCC(h.lat, h.lon)};
+    return Object.assign({here: true, approx: true, cc: 'nl'}, AMS);
   }
 }
 
@@ -392,16 +404,18 @@ async function refresh() {
   try {
     const loc = await resolveLocation();
     $('#placeName').textContent = loc.name;
-    const [m, n] = await Promise.allSettled([openMeteo(loc.lat, loc.lon), knmiNowcast(loc.lat, loc.lon)]);
+    const radarArea = inKnmiRadar(loc.lat, loc.lon);
+    const lowlands = loc.cc ? ['nl', 'be', 'lu'].includes(loc.cc) : radarArea;
+    const [m, n] = await Promise.allSettled([openMeteo(loc.lat, loc.lon, lowlands), radarArea ? knmiNowcast(loc.lat, loc.lon) : Promise.reject(new Error('noradar'))]);
     const model = m.status === 'fulfilled' ? m.value : null;
     const nc = n.status === 'fulfilled' ? n.value : null;
-    const diag = {radar: nc ? 'ok' : errText(n.reason), model: model ? 'ok' : errText(m.reason), modelName: model ? model.model : '', ref: nc ? nc.t0 : null, approx: !!loc.approx};
+    const diag = {radar: nc ? 'ok' : errText(n.reason), model: model ? 'ok' : errText(m.reason), modelName: model ? model.model : '', ref: nc ? nc.t0 : null, approx: !!loc.approx, noRadar: !radarArea};
     const samePlace = D && Math.abs(D.lat - loc.lat) < 0.011 && Math.abs(D.lon - loc.lon) < 0.011;
     if (!model && !nc) {
       if (samePlace) { D.diag = diag; D.failedAt = Date.now(); }
-      else D = {lat: loc.lat, lon: loc.lon, place: loc.name, nc: null, model: null, at: 0, diag};
+      else D = {lat: loc.lat, lon: loc.lon, place: loc.name, cc: loc.cc, nc: null, model: null, at: 0, diag};
     } else {
-      D = {lat: loc.lat, lon: loc.lon, place: loc.name, here: loc.here, nc, model,
+      D = {lat: loc.lat, lon: loc.lon, place: loc.name, cc: loc.cc, here: loc.here, nc, model,
         isDay: model ? model.isDay : (D ? D.isDay : null), at: Date.now(), diag};
       // keep a still-valid radar run if this time only the radar call failed
       if (!nc && samePlace && D0 && D0.nc && Date.now() - D0.nc.t0 < 40 * MIN) { D.nc = D0.nc; D.diag.radar = 'ok (anterior)'; }
@@ -612,6 +626,95 @@ function buildScene(day, wet) {
   }
   s += `<g fill="none" stroke="${day ? '#FFFFFF' : '#8FA2E6'}" stroke-width="1.7" stroke-linecap="round" opacity="${day ? .6 : .55}">${waves}</g>`;
   if (!day) s += `<g stroke="#FFD95A" stroke-width="2" stroke-linecap="round" opacity=".55">${lit.slice(0, 26).map((lx, i) => `<path d="M${f1(lx - 3)},${B + 13 + (i % 4) * 9}h${4 + (i % 3) * 2}"/>`).join('')}</g>`;
+  $('#scene').innerHTML = s;
+}
+/* ---------- scene: Spanish village with La Mancha windmills (SVG) ---------- */
+function windmill(x, base, s, night) {
+  const B = base, k = v => f1(v);
+  let g = `<path d="M${k(x - 9 * s)},${k(B)}L${k(x - 6 * s)},${k(B - 34 * s)}L${k(x + 6 * s)},${k(B - 34 * s)}L${k(x + 9 * s)},${k(B)}Z" fill="${night ? '#C9CFE3' : '#FBF8F0'}" stroke="${INK}" stroke-width="2.2" stroke-linejoin="round"/>`;
+  g += `<path d="M${k(x - 8 * s)},${k(B - 33 * s)}L${k(x)},${k(B - 47 * s)}L${k(x + 8 * s)},${k(B - 33 * s)}Z" fill="#5B3A26" stroke="${INK}" stroke-width="2.2" stroke-linejoin="round"/>`;
+  g += `<path d="M${k(x - 2.5 * s)},${k(B)}V${k(B - 7 * s)}A${k(2.5 * s)},${k(2.5 * s)} 0 0 1 ${k(x + 2.5 * s)},${k(B - 7 * s)}V${k(B)}Z" fill="#2E6FC8" stroke="${INK}" stroke-width="1.6"/>`;
+  g += `<rect x="${k(x - 1.8 * s)}" y="${k(B - 22 * s)}" width="${k(3.6 * s)}" height="${k(4.5 * s)}" fill="${night ? '#FFD95A' : '#33405F'}" stroke="${INK}" stroke-width="1.3"/>`;
+  const hx = x, hy = B - 36 * s, L = 30 * s, W = 6 * s;
+  let blades = '';
+  for (let i = 0; i < 4; i++) {
+    blades += `<g transform="rotate(${i * 90 + 20} ${k(hx)} ${k(hy)})"><rect x="${k(hx + 2 * s)}" y="${k(hy - W / 2)}" width="${k(L)}" height="${k(W)}" fill="rgba(255,255,255,.55)" stroke="${INK}" stroke-width="1.5"/>` +
+      `<path d="M${k(hx)},${k(hy)}H${k(hx + L + 2 * s)}" stroke="${INK}" stroke-width="1.6"/>` +
+      Array.from({length: 4}, (_, j) => `<path d="M${k(hx + 2 * s + (j + 1) * L / 5)},${k(hy - W / 2)}v${k(W)}" stroke="${INK}" stroke-width=".9"/>`).join('') + `</g>`;
+  }
+  g += `<g class="sails">${blades}<circle cx="${k(hx)}" cy="${k(hy)}" r="${k(2.2 * s)}" fill="${INK}"/></g>`;
+  return g;
+}
+function buildSceneES(day, wet) {
+  const r = rng(19640321), B = 318, night = !day;
+  const sky = day ? (wet ? ['#94A9BC', '#D7DFE4'] : ['#43ACEF', '#D3F0FF']) : (wet ? ['#1D2343', '#323E6C'] : ['#1A2358', '#3A4F95']);
+  let s = `<defs><linearGradient id="sky" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${sky[0]}"/><stop offset=".85" stop-color="${sky[1]}"/></linearGradient></defs>`;
+  s += `<rect x="-200" y="-200" width="760" height="760" fill="url(#sky)"/>`;
+  if (night) for (let i = 0; i < 18; i++) s += star(-40 + r() * 440, 20 + r() * 170, 2.5 + r() * 3);
+  const cf = day ? (wet ? '#E4E8EC' : '#FFFFFF') : (wet ? '#59607E' : '#7C88B8');
+  s += `<g class="drift2">${puff(178, 196, .4, cf, 6)}</g><g class="drift">${puff(-6, 172, .38, cf, 6)}</g>`;
+  // La Mancha hill with windmills
+  s += `<path d="M-30,270Q50,226 135,236T300,240Q340,236 390,246V330H-30Z" fill="${day ? (wet ? '#B9A36A' : '#DDB85B') : '#5B5640'}"/>`;
+  s += `<path d="M-30,270Q50,226 135,236T300,240Q340,236 390,246" fill="none" stroke="${INK}" stroke-width="2.4"/>`;
+  s += `<g fill="none" stroke="${INK}" stroke-width="1.1" opacity=".35"><path d="M10,262q20,-6 40,-4M70,250q18,-4 34,-2M160,246q22,-3 40,0"/></g>`;
+  s += windmill(38, 252, .62, night) + windmill(92, 240, .7, night) + windmill(150, 241, .56, night);
+  // church tower with a stork on top
+  const tx = 226, tw = 32, tt = 152;
+  s += `<rect x="${tx}" y="${tt}" width="${tw}" height="${B - tt}" fill="${night ? '#B9B4A6' : '#EFD9A8'}" stroke="${INK}" stroke-width="2.6"/>`;
+  s += `<g stroke="${INK}" stroke-width="1" opacity=".45">${Array.from({length: 8}, (_, i) => `<path d="M${tx},${tt + 14 + i * 18}h6M${tx + tw - 6},${tt + 23 + i * 18}h6"/>`).join('')}</g>`;
+  s += `<path d="M${tx + 9},${tt + 40}V${tt + 22}A7,7 0 0 1 ${tx + 23},${tt + 22}V${tt + 40}Z" fill="#2B2A33" stroke="${INK}" stroke-width="2"/>`;
+  s += `<path d="M${tx + 12},${tt + 33}q4,-12 8,0z" fill="#E9A23B" stroke="${INK}" stroke-width="1.5"/>`;
+  s += `<path d="M${tx - 5},${tt}L${tx + tw / 2},${tt - 22}L${tx + tw + 5},${tt}Z" fill="#D2693C" stroke="${INK}" stroke-width="2.6" stroke-linejoin="round"/>`;
+  const nx = tx + tw / 2, ny = tt - 22;
+  s += `<path d="M${nx - 13},${ny + 2}q13,-9 26,0q-13,7 -26,0z" fill="#8C6A44" stroke="${INK}" stroke-width="1.8"/>`;
+  s += `<g stroke="${INK}" stroke-linecap="round" stroke-linejoin="round"><path d="M${nx - 1},${ny - 2}l-2,-9M${nx + 3},${ny - 2}l1,-9" stroke="#E04A32" stroke-width="2"/>` +
+    `<path d="M${nx - 8},${ny - 14}q6,-12 18,-6q2,5 -4,7q-8,3 -14,-1z" fill="#fff" stroke-width="1.8"/><path d="M${nx - 9},${ny - 13}q4,2 9,1" stroke-width="2.4"/>` +
+    `<path d="M${nx + 8},${ny - 19}q0,-8 3,-12" fill="none" stroke-width="2"/><circle cx="${nx + 12}" cy="${ny - 33}" r="3.6" fill="#fff" stroke-width="1.6"/><path d="M${nx + 15},${ny - 33}l9,3" stroke="#E04A32" stroke-width="2.4"/></g>`;
+  // whitewashed houses
+  const wall = night ? '#C7CDE0' : '#FBF7EE', shut = ['#2E6FC8', '#3E8E5A', '#2E6FC8', '#7A4A2E'];
+  let x = -12, k = 0, hs = '', lit = [];
+  while (x < 372) {
+    if (x > tx - 30 && x < tx + tw - 8) { x = tx + tw - 4; }
+    const w = 44 + r() * 24, hgt = 52 + r() * 36, top = B - hgt, flat = r() < .35, sc = shut[k % shut.length];
+    hs += `<path d="${poly([[x, B], [x, top], [x + w, top], [x + w, B]], r, .7)}" fill="${wall}" stroke="${INK}" stroke-width="2.5" stroke-linejoin="round"/>`;
+    if (flat) hs += `<path d="M${f1(x - 2)},${f1(top)}h${f1(w + 4)}v-5h-${f1(w + 4)}z" fill="${wall}" stroke="${INK}" stroke-width="2.2"/>`;
+    else {
+      hs += `<path d="M${f1(x - 5)},${f1(top + 1)}L${f1(x + 3)},${f1(top - 13)}L${f1(x + w - 3)},${f1(top - 13)}L${f1(x + w + 5)},${f1(top + 1)}Z" fill="#D2693C" stroke="${INK}" stroke-width="2.4" stroke-linejoin="round"/>`;
+      let tl = '';
+      for (let tx2 = x + 1; tx2 < x + w; tx2 += 5) tl += `M${f1(tx2)},${f1(top - 12)}q-1.5,6 0,12`;
+      hs += `<path d="${tl}" fill="none" stroke="${INK}" stroke-width=".9" opacity=".55"/>`;
+      hs += `<path d="M${f1(x - 5)},${f1(top + 1)}` + Array.from({length: Math.ceil((w + 10) / 5)}, () => 'q2.5,3 5,0').join('') + `" fill="none" stroke="${INK}" stroke-width="1.4"/>`;
+    }
+    const n = w > 58 ? 2 : 1;
+    for (let wy = top + 10; wy <= B - 40; wy += 24) for (let i = 0; i < n; i++) {
+      const wx = x + (i + .5) * w / n - 5, on = night && r() < .45;
+      hs += `<rect x="${f1(wx - 5)}" y="${f1(wy)}" width="5" height="13" fill="${sc}" stroke="${INK}" stroke-width="1.4"/><rect x="${f1(wx + 10)}" y="${f1(wy)}" width="5" height="13" fill="${sc}" stroke="${INK}" stroke-width="1.4"/>`;
+      hs += `<rect x="${f1(wx)}" y="${f1(wy)}" width="10" height="13" fill="${on ? '#FFD95A' : '#33405F'}" stroke="${INK}" stroke-width="1.6"/>`;
+      if (on) lit.push(wx);
+      if (r() < .5) hs += `<path d="M${f1(wx - 2)},${f1(wy + 13)}h14M${f1(wx - 2)},${f1(wy + 19)}h14` + [0, 3.5, 7, 10.5, 14].map(d => `M${f1(wx - 2 + d)},${f1(wy + 13)}v6`).join('') + `" stroke="${INK}" stroke-width="1.2" fill="none"/>`;
+      else hs += `<rect x="${f1(wx)}" y="${f1(wy + 14)}" width="10" height="4" fill="#C8553D" stroke="${INK}" stroke-width="1.2"/><circle cx="${f1(wx + 3)}" cy="${f1(wy + 12.5)}" r="2" fill="#E04A32" stroke="${INK}" stroke-width=".8"/><circle cx="${f1(wx + 7.5)}" cy="${f1(wy + 12)}" r="2" fill="#E04A32" stroke="${INK}" stroke-width=".8"/>`;
+    }
+    const dx = x + w * (r() < .5 ? .28 : .6) - 6;
+    hs += `<path d="M${f1(dx)},${B}V${B - 14}A7,7 0 0 1 ${f1(dx + 14)},${B - 14}V${B}Z" fill="${k % 3 === 1 ? '#2E6FC8' : '#7A4A2E'}" stroke="${INK}" stroke-width="1.9"/>`;
+    hs += `<path d="M${f1(dx + 7)},${B - 20}v20" stroke="${INK}" stroke-width="1" opacity=".6"/>`;
+    for (let p = 0; p < 2; p++) { const px = x + 6 + r() * (w - 12); if (Math.abs(px - dx - 7) < 12) continue; hs += `<rect x="${f1(px - 3)}" y="${f1(top + 6 + r() * 4)}" width="6" height="5" fill="#C8553D" stroke="${INK}" stroke-width="1.1"/><circle cx="${f1(px - 1.5)}" cy="${f1(top + 5.5)}" r="1.8" fill="#E04A32"/><circle cx="${f1(px + 2)}" cy="${f1(top + 5)}" r="1.8" fill="#E04A32"/>`; }
+    x += w + (r() < .2 ? 4 : 0); k++;
+  }
+  s += hs;
+  // orange tree in a planter
+  const ox = 120;
+  s += `<path d="M${ox - 2.5},${B - 6}L${ox - 1.5},${B - 30}L${ox + 1.5},${B - 30}L${ox + 2.5},${B - 6}Z" fill="#6B4A2F" stroke="${INK}" stroke-width="2"/>`;
+  s += puff(ox, B - 44, .4, day ? '#4E8F3A' : '#355E33', 6, [[-14, 6, 14], [0, -8, 17], [14, 4, 14], [0, 10, 13], [-6, -2, 12], [8, -2, 12]]);
+  s += [[-7, -48], [5, -54], [8, -41], [-3, -38], [-10, -56]].map(([a, b]) => `<circle cx="${ox + a}" cy="${B + b}" r="2.6" fill="#F28C28" stroke="${INK}" stroke-width="1"/>`).join('');
+  s += `<path d="M${ox - 9},${B - 8}h18l-2,8h-14z" fill="#C8553D" stroke="${INK}" stroke-width="1.8"/>`;
+  // pavement and cobbled street
+  s += `<rect x="-200" y="${B}" width="760" height="7" fill="#E5D3AA" stroke="${INK}" stroke-width="2.4"/>`;
+  s += `<rect x="-200" y="${B + 7}" width="760" height="80" fill="${wet ? '#A8875B' : '#C9A26C'}"/>`;
+  let cob = '';
+  for (let y = B + 11, row = 0; y < 362; y += 8, row++) for (let cx = -10 + (row % 2) * 7; cx < 372; cx += 14) cob += `<rect x="${f1(cx + (r() - .5) * 2)}" y="${y}" width="${f1(10 + r() * 2)}" height="5.5" rx="2.5"/>`;
+  s += `<g fill="none" stroke="${INK}" stroke-width="1.1" opacity=".3">${cob}</g>`;
+  if (wet) s += `<g fill="rgba(255,255,255,.35)" stroke="${INK}" stroke-width="1.2">${[[60, 340, 22], [210, 350, 30], [320, 336, 18]].map(([a, b, c]) => `<ellipse cx="${a}" cy="${b}" rx="${c}" ry="4"/>`).join('')}</g>`;
+  if (night) s += `<g fill="#FFD95A" opacity=".25">${lit.slice(0, 12).map(lx => `<ellipse cx="${f1(lx + 5)}" cy="${B + 18}" rx="6" ry="2"/>`).join('')}</g>`;
   $('#scene').innerHTML = s;
 }
 function buildSun(day) {
@@ -844,8 +947,11 @@ function render() {
   const hr = new Date().getHours();
   const day = src.isDay == null ? (hr >= 8 && hr < 17) : !!src.isDay;
   const wet = nowR >= 0.1;
-  const key = [day, wet].join('|');
-  if (key !== sceneKey) { sceneKey = key; buildScene(day, wet); buildSun(day); }
+  const cc = (src.cc || (D && D.cc) || guessCC(src.lat || (D && D.lat) || 0, src.lon || (D && D.lon) || 0) || 'nl');
+  const kind = cc === 'es' ? 'es' : 'nl';
+  const key = [kind, day, wet].join('|');
+  if (key !== sceneKey) { sceneKey = key; (kind === 'es' ? buildSceneES : buildScene)(day, wet); buildSun(day); }
+  $('#p1').classList.toggle('windy', wet);
   const mood = moodFor(samples, now);
   if (mood + day !== mascotKey) { mascotKey = mood + day; buildMascot(mood); }
   $('#sunWrap').classList.toggle('hide', !(mood === 'happy' || mood === 'calm'));
@@ -863,9 +969,9 @@ function renderStatus() {
   st.classList.remove('warn');
   if (demo) { b.textContent = 'Simulación'; s.textContent = 'toca aquí para volver'; return; }
   if (!D || !D.at) { b.textContent = D && D.diag ? 'Sin conexión' : 'Paraplu'; s.textContent = D && D.diag ? 'no se pudieron cargar los datos' : 'cargando'; if (D && D.diag) st.classList.add('warn'); return; }
-  const radarOk = !!D.nc;
-  b.textContent = radarOk ? 'Radar KNMI' + (D.model ? ' + HARMONIE' : '') : (D.model ? D.model.model + ' (sin radar)' : 'Sin datos');
-  if (!radarOk) st.classList.add('warn');
+  const radarOk = !!D.nc, noRadarHere = D.diag && D.diag.noRadar;
+  b.textContent = radarOk ? 'Radar KNMI' + (D.model ? ' + HARMONIE' : '') : (D.model ? (D.model.model === 'Open-Meteo' ? 'Modelo Open-Meteo' : D.model.model) + (noRadarHere ? '' : ' (sin radar)') : 'Sin datos');
+  if (!radarOk && !noRadarHere) st.classList.add('warn');
   const age = Date.now() - D.at;
   s.textContent = (D.failedAt ? 'sin conexión, datos de las ' : 'actualizado a las ') + hm(D.at) + (age > 20 * MIN ? ' (hace ' + Math.round(age / MIN) + ' min)' : '');
 }
@@ -979,7 +1085,7 @@ $('#search').addEventListener('input', e => {
         const sub = [p.admin1, p.country].filter(Boolean).join(', ');
         r.querySelector('.t').textContent = p.name; r.querySelector('.s').textContent = sub;
         r.addEventListener('click', () => {
-          S.places.push({name: p.name, sub, lat: +p.latitude.toFixed(3), lon: +p.longitude.toFixed(3)});
+          S.places.push({name: p.name, sub, lat: +p.latitude.toFixed(3), lon: +p.longitude.toFixed(3), cc: (p.country_code || '').toLowerCase()});
           S.sel = S.places.length - 1; save();
           $('#search').value = ''; box.style.display = 'none';
           buildPlaces(); refresh();
@@ -1025,8 +1131,9 @@ function buildSettings() {
   if (!d) diag.innerHTML = 'Aún no hay datos.';
   else {
     const line = (label, val, extra) => '<b>' + label + '</b>: <span class="' + (/^ok/.test(val) ? 'ok' : 'bad') + '">' + (/^ok/.test(val) ? 'funciona' + (val.length > 2 ? ' ' + val.slice(3) : '') : val) + '</span>' + (extra || '');
-    diag.innerHTML = line('Radar KNMI (2 h, cada 5 min)', d.radar, d.ref ? ', pasada de las ' + hm(d.ref) : '') + '<br>' +
-      line('Modelo ' + (d.modelName || 'KNMI HARMONIE') + ' (24 h)', d.model) +
+    diag.innerHTML = (d.noRadar ? '<b>Radar</b>: no hay nowcast de radar abierto fuera de la zona de KNMI, así que aquí todo viene del modelo, hora a hora.'
+      : line('Radar KNMI (2 h, cada 5 min)', d.radar, d.ref ? ', pasada de las ' + hm(d.ref) : '')) + '<br>' +
+      line('Modelo ' + (d.modelName === 'Open-Meteo' ? 'Open-Meteo (el mejor disponible para la zona)' : (d.modelName || 'KNMI HARMONIE')) + ' (24 h)', d.model) +
       (d.approx ? '<br><span class="bad">Sin acceso a tu ubicación: se usa la última conocida o Amsterdam.</span>' : '') +
       (D.at ? '<br>Última actualización: ' + hm(D.at) : '');
   }
