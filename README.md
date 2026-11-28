@@ -13,14 +13,6 @@ Lluvia minuto a minuto para Países Bajos, contada en viñetas. Web app personal
 
 Si el radar no responde (el acceso anónimo de KNMI tiene un cupo compartido por hora), Paraplu sigue con el modelo y lo indica abajo en rojo. Para tener cupo propio, pide gratis una clave WMS en [developer.dataplatform.knmi.nl](https://developer.dataplatform.knmi.nl/apis) y pégala en Ajustes.
 
-## Publicar en GitHub Pages
-
-En Settings > Pages, elige Deploy from a branch, rama `main`, carpeta `/ (root)` y guarda. En uno o dos minutos estará en `https://emiliosolanes.github.io/paraplu/`.
-
-## Instalar en el iPhone
-
-Abre esa dirección en Safari, toca Compartir y luego Añadir a pantalla de inicio.
-
 ## Archivos
 
 - `index.html`: la app completa.
