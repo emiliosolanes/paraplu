@@ -9,7 +9,7 @@ Lluvia minuto a minuto para Países Bajos, contada en viñetas. Web app personal
 - **En España** (y en cualquier sitio fuera de la zona del radar de KNMI) no hay nowcast de radar abierto, así que todo viene del mejor modelo de Open-Meteo para la zona, hora a hora. El fondo cambia según el país: canal de Amsterdam en Países Bajos, pueblo blanco con molinos de La Mancha y cigüeña en España.
 - La nube cambia de humor según el pronóstico: contenta si no llueve, preocupada si viene lluvia en las próximas 3 horas y gruñona cuando llueve. En su bocadillo te dice cuándo empieza, cuánto dura o cuándo para.
 - Abajo, la lluvia cuelga de la línea del tiempo como gotas de tinta: cuanto más larga, más fuerte. Desliza el dedo por el gráfico para ver la hora y los mm/h.
-- Cambia entre 4 y 24 horas con las pestañas. En Ajustes eliges qué cuenta como lluvia, cuenta atrás u hora, lugares guardados y una simulación de chaparrón para enseñarla.
+- Pestañas de 4 h, 24 h, 48 h y 72 h con la lluvia hora a hora, y vistas de 7 y 15 días con una gota por día (mm totales, horas de lluvia y probabilidad cuando el modelo la da). Más allá de 2,5 días, Open-Meteo completa KNMI HARMONIE con ECMWF. En Ajustes eliges qué cuenta como lluvia, cuenta atrás u hora, lugares guardados y una simulación de chaparrón para enseñarla.
 - Tu posición se redondea a unos 1 km antes de consultar. Ajustes y lugares se guardan solo en el teléfono.
 
 Si el radar no responde (el acceso anónimo de KNMI tiene un cupo compartido por hora), Paraplu sigue con el modelo y lo indica abajo en rojo. Para tener cupo propio, pide gratis una clave WMS en [developer.dataplatform.knmi.nl](https://developer.dataplatform.knmi.nl/apis) y pégala en Ajustes.

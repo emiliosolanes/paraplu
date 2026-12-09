@@ -70,8 +70,8 @@ svg{display:block}
 
 /* Panel 2: the chart */
 #p2{flex:1;min-height:200px;margin-top:16px;background:var(--card);display:flex;flex-direction:column}
-#tabs{display:flex;gap:8px;padding:10px 10px 0}
-#tabs button{height:34px;padding:0 12px;border:2.5px solid var(--ink);border-radius:9px;background:#fff;font-weight:700;font-size:14px;letter-spacing:.03em;box-shadow:2px 2px 0 var(--ink)}
+#tabs{display:flex;gap:5px;padding:10px 8px 0}
+#tabs button{flex:1;min-width:0;white-space:nowrap;height:34px;padding:0 2px;border:2.5px solid var(--ink);border-radius:9px;background:#fff;font-weight:700;font-size:12px;letter-spacing:0;box-shadow:2px 2px 0 var(--ink)}
 #tabs button.on{background:var(--yellow)}
 #tabs button:active{transform:translate(2px,2px);box-shadow:none}
 #chartWrap{position:relative;flex:1;touch-action:none}
@@ -156,7 +156,7 @@ svg{display:block}
   </section>
 
   <section class="panel" id="p2" aria-label="Gráfico de lluvia">
-    <div id="tabs"><button data-v="4">PRÓXIMAS 4 H</button><button data-v="24">24 H</button></div>
+    <div id="tabs"><button data-v="4">4 H</button><button data-v="24">24 H</button><button data-v="48">48 H</button><button data-v="72">72 H</button><button data-v="7d">7 DÍAS</button><button data-v="15d">15 DÍAS</button></div>
     <div id="chartWrap"><canvas id="chart"></canvas><canvas id="over"></canvas><div id="tip"></div></div>
   </section>
 
@@ -342,7 +342,7 @@ async function knmiNowcast(lat, lon) {
 
 async function openMeteo(lat, lon, knmi) {
   const base = 'https://api.open-meteo.com/v1/forecast?latitude=' + lat + '&longitude=' + lon +
-    '&minutely_15=precipitation&hourly=precipitation&current=is_day&forecast_days=3&timeformat=unixtime&timezone=GMT';
+    '&minutely_15=precipitation&hourly=precipitation&daily=precipitation_sum,precipitation_hours,precipitation_probability_max&current=is_day&forecast_days=15&timeformat=unixtime&timezone=auto';
   let j, model = 'KNMI HARMONIE';
   if (!knmi) { j = await getJSON(base); model = 'Open-Meteo'; }
   else try { j = await getJSON(base + '&models=knmi_seamless'); }
@@ -361,7 +361,10 @@ async function openMeteo(lat, lon, knmi) {
     h.time.forEach((t, i) => { const v = h.precipitation[i], e = t * 1000; if (v != null && e - HOUR >= end - 1) iv.push([e - HOUR, e, Math.max(0, v)]); });
   }
   if (!iv.length) throw new Error('nodata');
-  return {iv, model, isDay: j.current ? !!j.current.is_day : null};
+  const dl = j.daily, daily = [];
+  if (dl && dl.time) dl.time.forEach((t, i) => daily.push({t: t * 1000, sum: dl.precipitation_sum ? dl.precipitation_sum[i] : null,
+    hours: dl.precipitation_hours ? dl.precipitation_hours[i] : null, prob: dl.precipitation_probability_max ? dl.precipitation_probability_max[i] : null}));
+  return {iv, model, daily, isDay: j.current ? !!j.current.is_day : null};
 }
 
 /* ---------- location ---------- */
@@ -749,9 +752,23 @@ function moodFor(samples, now) {
 
 /* ---------- chart: rain hanging from the timeline like ink drips ---------- */
 let G = null;
+const VIEW = {'4': [4, 5], '24': [24, 15], '48': [48, 30], '72': [72, 60]};
+const WD = ['dom', 'lun', 'mar', 'mié', 'jue', 'vie', 'sáb'];
+function dayName(t, now) {
+  if (sameDay(t, now)) return 'hoy';
+  if (sameDay(t, now + 24 * HOUR)) return 'mañana';
+  const d = new Date(t); return WD[d.getDay()] + ' ' + d.getDate();
+}
+function localTicks(from, to, every) { // full local hours divisible by `every`
+  const out = [], d = new Date(from);
+  d.setMinutes(0, 0, 0); if (d.getTime() < from) d.setHours(d.getHours() + 1);
+  while (d.getHours() % every) d.setHours(d.getHours() + 1);
+  for (; d.getTime() < to; d.setHours(d.getHours() + every)) out.push(d.getTime());
+  return out;
+}
 function columnsFor(src, now, view) {
-  const span = view === '24' ? 24 * HOUR : 4 * HOUR;
-  const step = view === '24' ? 15 * MIN : STEP;
+  const v = VIEW[view] || VIEW['4'];
+  const span = v[0] * HOUR, step = v[1] * MIN;
   const cols = [];
   for (let t = now; t < now + span - 1; t += step) {
     let r = null;
@@ -763,6 +780,7 @@ function columnsFor(src, now, view) {
 function drawChart(src, now, samples) {
   const {ctx, w, h} = fit($('#chart'));
   ctx.clearRect(0, 0, w, h);
+  if (S.view === '7d' || S.view === '15d') return drawWeek(src, now, ctx, w, h, S.view === '15d' ? 15 : 7);
   const x0 = 38, x1 = w - 12, axisY = 32, bot = h - 10, maxD = bot - axisY - 30;
   const {cols, span} = columnsFor(src, now, S.view);
   const colW = (x1 - x0) / cols.length;
@@ -824,33 +842,38 @@ function drawChart(src, now, samples) {
   // timeline
   ctx.strokeStyle = INK; ctx.lineWidth = 2.6;
   ctx.beginPath(); ctx.moveTo(6, axisY); ctx.lineTo(w - 6, axisY); ctx.stroke();
-  const mid = new Date(now); mid.setHours(24, 0, 0, 0);
-  if (mid.getTime() < now + span) {
-    const mx = xOf(mid.getTime());
-    ctx.beginPath(); ctx.arc(mx, axisY, 5.5, 0, 7); ctx.fillStyle = '#FFE9A6'; ctx.fill(); ctx.lineWidth = 2; ctx.stroke();
-  }
+  const mids = [];
+  for (let m = new Date(now); ; ) { m.setHours(24, 0, 0, 0); if (m.getTime() >= now + span) break; mids.push(m.getTime()); }
+  mids.forEach(mt => { const mx = xOf(mt); ctx.beginPath(); ctx.arc(mx, axisY, 5.5, 0, 7); ctx.fillStyle = '#FFE9A6'; ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = INK; ctx.stroke(); });
   // labels
   ctx.font = FONT('700 13px');
   ctx.textAlign = 'center';
   const labels = [{x: x0, txt: 'ahora', pr: 0, strong: true}];
   if (S.view === '4') {
     for (let t = Math.ceil((now + 6 * MIN) / (30 * MIN)) * 30 * MIN; t < now + span; t += 30 * MIN) labels.push({x: xOf(t), txt: axisLabel(t, now), pr: 1});
+  } else if (S.view === '48' || S.view === '72') {
+    mids.forEach(mt => labels.push({x: xOf(mt), txt: dayName(mt, now), pr: 1, strong: true}));
+    const every = S.view === '48' ? 6 : 12;
+    for (const t of localTicks(now + HOUR, now + span - HOUR, every)) {
+      if (new Date(t).getHours() === 0) continue;
+      labels.push({x: xOf(t), txt: S.view === '48' ? axisLabel(t, now) : '', pr: 2});
+    }
   } else {
     const eps = episodes(samples, thr);
     if (S.labels && eps.length) eps.forEach(e => {
       if (e.start > now + 10 * MIN) labels.push({x: xOf(e.start), txt: axisLabel(round5(e.start), now), pr: 1});
       if (e.end && e.end < now + span) labels.push({x: xOf(e.end), txt: axisLabel(round5(e.end), now), pr: 2});
     });
-    else for (let t = Math.ceil((now + 40 * MIN) / (3 * HOUR)) * 3 * HOUR; t < now + span - 30 * MIN; t += 3 * HOUR) labels.push({x: xOf(t), txt: axisLabel(t, now), pr: 1});
+    else for (const t of localTicks(now + 40 * MIN, now + span - 30 * MIN, 3)) labels.push({x: xOf(t), txt: axisLabel(t, now), pr: 1});
   }
   const placed = [];
   labels.sort((a, b) => a.pr - b.pr || a.x - b.x).forEach(l => {
-    const tw = ctx.measureText(l.txt).width, x = clamp(l.x, tw / 2 + 4, w - tw / 2 - 4);
+    const tw = l.txt ? ctx.measureText(l.txt).width : 0, x = l.txt ? clamp(l.x, tw / 2 + 4, w - tw / 2 - 4) : l.x;
     const a = x - tw / 2 - 3, b = x + tw / 2 + 3;
     if (placed.some(p => a < p[1] && b > p[0])) return;
     placed.push([a, b]);
     ctx.fillStyle = l.strong ? INK : '#3B3842';
-    ctx.fillText(l.txt, x, axisY - 12);
+    if (l.txt) ctx.fillText(l.txt, x, axisY - 12);
     ctx.strokeStyle = INK; ctx.lineWidth = 2;
     ctx.beginPath(); ctx.moveTo(l.x, axisY - 6); ctx.lineTo(l.x, axisY + 4); ctx.stroke();
   });
@@ -890,9 +913,100 @@ function drawChart(src, now, samples) {
     const midY = axisY + (bot - axisY) * .45;
     ctx.fillText(known ? '¡NI UNA GOTA!' : 'SIN DATOS', (x0 + x1) / 2, midY);
     ctx.font = FONT('700 14px');
-    ctx.fillText(known ? (S.view === '24' ? 'en las próximas 24 horas' : 'en las próximas 4 horas') : 'toca actualizar para reintentar', (x0 + x1) / 2, midY + 24);
+    ctx.fillText(known ? 'en las próximas ' + (VIEW[S.view] || VIEW['4'])[0] + ' horas' : 'toca actualizar para reintentar', (x0 + x1) / 2, midY + 24);
   }
   return hasRain;
+}
+
+/* ---------- week: one ink drip per day ---------- */
+function dayStats(src, t0) {
+  const t1 = new Date(t0); t1.setDate(t1.getDate() + 1);
+  const end = t1.getTime();
+  let sum = 0, any = false; const wetHours = new Set();
+  for (let t = t0; t < end; t += 15 * MIN) {
+    const r = rateAt(t, src).r;
+    if (r == null) continue;
+    any = true; sum += r * 0.25;
+    if (r >= 0.1) wetHours.add(Math.floor((t - t0) / HOUR));
+  }
+  const rec = src.model && src.model.daily ? src.model.daily.find(d => sameDay(d.t, t0)) : null;
+  if (rec && rec.sum != null) return {sum: rec.sum, hours: rec.hours != null ? Math.round(rec.hours) : wetHours.size, prob: rec.prob};
+  return any ? {sum, hours: wetHours.size, prob: rec ? rec.prob : null} : null;
+}
+function sunIcon(ctx, x, y, r) {
+  ctx.strokeStyle = INK; ctx.lineWidth = 1.8; ctx.fillStyle = '#FFB627';
+  for (let i = 0; i < 8; i++) {
+    const a = i * Math.PI / 4;
+    ctx.beginPath(); ctx.moveTo(x + Math.cos(a - .2) * r * 1.15, y + Math.sin(a - .2) * r * 1.15);
+    ctx.lineTo(x + Math.cos(a) * r * 1.75, y + Math.sin(a) * r * 1.75); ctx.lineTo(x + Math.cos(a + .2) * r * 1.15, y + Math.sin(a + .2) * r * 1.15);
+    ctx.closePath(); ctx.fill(); ctx.stroke();
+  }
+  ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.fillStyle = '#FFD23F'; ctx.fill(); ctx.lineWidth = 2.2; ctx.stroke();
+}
+function drawWeek(src, now, ctx, w, h, n) {
+  const big = n > 7, x0 = 8, x1 = w - 8, axisY = big ? 42 : 32, bot = h - 8;
+  const colW = (x1 - x0) / n, maxD = Math.max(40, bot - axisY - (big ? 44 : 78));
+  const start = new Date(now); start.setHours(0, 0, 0, 0);
+  const days = [];
+  for (let i = 0; i < n; i++) { const d = new Date(start); d.setDate(start.getDate() + i); days.push({t: d.getTime(), st: dayStats(src, d.getTime())}); }
+  G = {week: true, x0, x1, colW, days, axisY, bot, w, h, now};
+  // today's cell
+  if (big) days.forEach((d, i) => { const wd = new Date(d.t).getDay(); if (wd === 0 || wd === 6) { ctx.fillStyle = 'rgba(88,164,236,.10)'; ctx.fillRect(x0 + i * colW, axisY, colW, bot - axisY); } });
+  ctx.fillStyle = 'rgba(255,210,63,.22)'; ctx.fillRect(x0, axisY, colW, bot - axisY);
+  ctx.strokeStyle = 'rgba(27,26,31,.18)'; ctx.lineWidth = 1.5; ctx.setLineDash([4, 5]);
+  ctx.beginPath(); for (let i = 1; i < n; i++) { ctx.moveTo(x0 + i * colW, axisY + 6); ctx.lineTo(x0 + i * colW, bot); } ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.strokeStyle = INK; ctx.lineWidth = 2.6;
+  ctx.beginPath(); ctx.moveTo(6, axisY); ctx.lineTo(w - 6, axisY); ctx.stroke();
+  ctx.font = FONT('700 13px'); ctx.textAlign = 'center';
+  const known = days.some(d => d.st);
+  days.forEach((d, i) => {
+    const cx = x0 + (i + .5) * colW;
+    ctx.fillStyle = INK;
+    if (big) {
+      const dd = new Date(d.t);
+      ctx.font = FONT('700 12px'); ctx.fillText('DLMXJVS'[dd.getDay()], cx, axisY - 24);
+      ctx.font = FONT('700 13px'); ctx.fillText(String(dd.getDate()), cx, axisY - 9);
+    } else ctx.fillText(i === 0 ? 'hoy' : i === 1 ? 'mañ.' : WD[new Date(d.t).getDay()], cx, axisY - 12);
+    ctx.strokeStyle = INK; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x0 + i * colW, axisY - 5); ctx.lineTo(x0 + i * colW, axisY + 4); ctx.stroke();
+    const st = d.st;
+    if (!st) return;
+    let textY;
+    if (st.sum >= 0.1) {
+      const depth = Math.max(12, clamp(Math.log(st.sum / 0.1) / Math.log(40 / 0.1), .1, 1) * maxD);
+      const bw = Math.min(34, colW * (big ? .7 : .62)), xa = cx - bw / 2, xb = cx + bw / 2, yb = axisY + depth;
+      const p = new Path2D();
+      p.moveTo(xa, axisY); p.lineTo(xa, yb - bw * .55);
+      p.quadraticCurveTo(xa, yb, cx, yb + bw * .25);
+      p.quadraticCurveTo(xb, yb, xb, yb - bw * .55);
+      p.lineTo(xb, axisY); p.closePath();
+      ctx.fillStyle = RAIN; ctx.fill(p);
+      ctx.save(); ctx.clip(p); ctx.strokeStyle = RAIN_D; ctx.lineWidth = 1.3; ctx.globalAlpha = .55; ctx.beginPath();
+      for (let y = axisY - 20; y < yb + 20; y += 5) { ctx.moveTo(xb - bw * .32, y + 10); ctx.lineTo(xb + 4, y); }
+      ctx.stroke(); ctx.restore();
+      ctx.strokeStyle = INK; ctx.lineWidth = 2.4; ctx.lineJoin = 'round'; ctx.stroke(p);
+      if (depth > 30) { ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(xa + 5, axisY + 7); ctx.lineTo(xa + 5, axisY + depth * .5); ctx.stroke(); }
+      const s = (big ? 2.2 : 3) + clamp(st.sum / 15, 0, 1) * (big ? 2 : 3);
+      cartoonDrop(ctx, cx, yb + bw * .25 + s * 1.7 + 6, s, big ? 1.4 : 1.7);
+      textY = yb + bw * .25 + s * 3.2 + (big ? 18 : 22);
+      ctx.fillStyle = INK; ctx.font = FONT(big ? '700 12px' : '700 13px');
+      ctx.fillText(big ? num(st.sum) : num(st.sum) + ' mm', cx, textY);
+    } else {
+      sunIcon(ctx, cx, axisY + (big ? 24 : 34), big ? 5.5 : 8);
+      textY = axisY + 72;
+      if (!big) { ctx.fillStyle = INK; ctx.font = FONT('700 14px'); ctx.fillText('seco', cx, textY); }
+    }
+    if (big) return;
+    ctx.fillStyle = '#6F6553'; ctx.font = FONT('700 11px');
+    const extra = [st.sum >= 0.1 && st.hours ? st.hours + 'h' : '', st.prob != null ? st.prob + '%' : ''].filter(Boolean).join(' · ');
+    if (extra) ctx.fillText(extra, cx, textY + 16);
+  });
+  if (!known) {
+    ctx.textAlign = 'center'; ctx.fillStyle = '#8B806A'; ctx.font = '26px "Bangers", Impact, sans-serif';
+    ctx.fillText('SIN DATOS', (x0 + x1) / 2, axisY + (bot - axisY) * .45);
+  }
+  return days.some(d => d.st && d.st.sum >= 0.1);
 }
 
 /* ---------- cartoon rain falling from the cloud ---------- */
@@ -988,6 +1102,23 @@ function haptic() {
 function scrubAt(clientX) {
   if (!G) return;
   const rect = $('#chartWrap').getBoundingClientRect();
+  if (G.week) {
+    const px = clamp(clientX - rect.left, G.x0, G.x1 - 1);
+    const ci = clamp(Math.floor((px - G.x0) / G.colW), 0, G.days.length - 1), d = G.days[ci];
+    const {ctx, w, h} = fit($('#over'));
+    ctx.clearRect(0, 0, w, h);
+    ctx.strokeStyle = INK; ctx.lineWidth = 2.6; ctx.setLineDash([6, 4]);
+    ctx.strokeRect(G.x0 + ci * G.colW + 2, G.axisY + 4, G.colW - 4, G.bot - G.axisY - 6);
+    ctx.setLineDash([]);
+    const st = d.st, tip = $('#tip');
+    const name = dayName(d.t, G.now), dn = name.charAt(0).toUpperCase() + name.slice(1);
+    tip.textContent = dn + ' · ' + (!st ? 'sin datos' : st.sum < 0.1 ? 'seco' : num(st.sum) + ' mm' + (st.hours ? ' en ' + st.hours + ' h' : '')) + (st && st.prob != null ? ', prob. ' + st.prob + '%' : '');
+    tip.style.display = 'block';
+    const tw = tip.offsetWidth;
+    tip.style.left = clamp(G.x0 + (ci + .5) * G.colW - tw / 2, 4, w - tw - 4) + 'px';
+    if (ci !== lastCol) { if (st && st.sum >= 0.1) haptic(); lastCol = ci; }
+    return;
+  }
   const px = clamp(clientX - rect.left, G.x0, G.x1 - 1);
   const ci = clamp(Math.floor((px - G.x0) / G.colW), 0, G.cols.length - 1);
   const col = G.cols[ci];
@@ -1037,7 +1168,11 @@ function startDemo() {
     if (hh > 18.5 && hh < 19.5) r = 0.7;
     iv.push([t, t + 15 * MIN, Math.max(0, r)]);
   }
-  demo = {nc: {t0, v}, model: {iv, model: 'Simulación'}, isDay: D ? D.isDay : null, place: D && D.place};
+  const daily = [];
+  const d0 = new Date(now); d0.setHours(0, 0, 0, 0);
+  [2.4, 6.8, 0, 0.3, 14.5, 3.1, 0, 0, 1.2, 8.4, 4.0, 0, 0.6, 11.2, 2.2].forEach((sum, i) => { const d = new Date(d0); d.setDate(d0.getDate() + i); daily.push({t: d.getTime(), sum, hours: sum ? Math.max(1, Math.round(sum / 1.4)) : 0, prob: sum ? Math.min(95, 35 + Math.round(sum * 5)) : 5}); });
+  for (let t = t0 + 26 * HOUR; t < now + 16 * 24 * HOUR; t += HOUR) iv.push([t, t + HOUR, 0]);
+  demo = {nc: {t0, v}, model: {iv, daily, model: 'Simulación'}, isDay: D ? D.isDay : null, place: D && D.place};
   closeSheet();
   render();
 }
