@@ -237,7 +237,9 @@ const laLas = t => (new Date(t).getHours() === 1 ? 'la ' : 'las ') + hm(t);
 const sameDay = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
 const round5 = t => Math.round(t / STEP) * STEP;
 const num = v => v < 10 ? v.toFixed(1).replace('.', ',') : String(Math.round(v));
-function word(r) {
+function word(r, f) {
+  if (f >= 0.75) return r < 0.5 ? 'Nevisca' : r < 2 ? 'Nieve' : 'Nevada fuerte';
+  if (f >= 0.25) return 'Aguanieve';
   if (r < 0.5) return 'Llovizna';
   if (r < 2.5) return 'Lluvia ligera';
   if (r < 10) return 'Lluvia moderada';
@@ -342,7 +344,7 @@ async function knmiNowcast(lat, lon) {
 
 async function openMeteo(lat, lon, knmi) {
   const base = 'https://api.open-meteo.com/v1/forecast?latitude=' + lat + '&longitude=' + lon +
-    '&minutely_15=precipitation&hourly=precipitation&daily=precipitation_sum,precipitation_hours,precipitation_probability_max&current=is_day&forecast_days=15&timeformat=unixtime&timezone=auto';
+    '&minutely_15=precipitation&hourly=precipitation,snowfall&daily=precipitation_sum,precipitation_hours,precipitation_probability_max,snowfall_sum&current=is_day&forecast_days=15&timeformat=unixtime&timezone=auto';
   let j, model = 'KNMI HARMONIE';
   if (!knmi) { j = await getJSON(base); model = 'Open-Meteo'; }
   else try { j = await getJSON(base + '&models=knmi_seamless'); }
@@ -361,10 +363,17 @@ async function openMeteo(lat, lon, knmi) {
     h.time.forEach((t, i) => { const v = h.precipitation[i], e = t * 1000; if (v != null && e - HOUR >= end - 1) iv.push([e - HOUR, e, Math.max(0, v)]); });
   }
   if (!iv.length) throw new Error('nodata');
+  // snow share per hour: Open-Meteo snowfall is in cm, 0.7 cm per mm of water
+  const snow = [];
+  if (h && h.time && h.snowfall) h.time.forEach((t, i) => {
+    const p = h.precipitation[i], sn = h.snowfall[i];
+    if (p > 0 && sn > 0) snow.push([t * 1000 - HOUR, t * 1000, Math.min(1, (sn / 0.7) / p)]);
+  });
   const dl = j.daily, daily = [];
   if (dl && dl.time) dl.time.forEach((t, i) => daily.push({t: t * 1000, sum: dl.precipitation_sum ? dl.precipitation_sum[i] : null,
-    hours: dl.precipitation_hours ? dl.precipitation_hours[i] : null, prob: dl.precipitation_probability_max ? dl.precipitation_probability_max[i] : null}));
-  return {iv, model, daily, isDay: j.current ? !!j.current.is_day : null};
+    hours: dl.precipitation_hours ? dl.precipitation_hours[i] : null, prob: dl.precipitation_probability_max ? dl.precipitation_probability_max[i] : null,
+    snow: dl.snowfall_sum ? dl.snowfall_sum[i] : null}));
+  return {iv, model, daily, snow, isDay: j.current ? !!j.current.is_day : null};
 }
 
 /* ---------- location ---------- */
@@ -434,25 +443,31 @@ async function refresh() {
 let D0 = D;
 
 /* ---------- series ---------- */
+function snowAt(t, src) {
+  const sn = src.model && src.model.snow;
+  if (!sn) return 0;
+  for (const x of sn) if (t >= x[0] && t < x[1]) return x[2];
+  return 0;
+}
 function rateAt(t, src) {
   const nc = src.nc;
   if (nc && t >= nc.t0 && t < nc.t0 + 25 * STEP) {
     const v = nc.v[Math.floor((t - nc.t0) / STEP)];
-    if (v != null) return {r: v, s: 'radar'};
+    if (v != null) return {r: v, s: 'radar', f: v > 0 ? snowAt(t, src) : 0};
   }
   const iv = src.model ? src.model.iv : null;
   if (iv) {
     let lo = 0, hi = iv.length - 1;
     while (lo <= hi) {
       const mid = (lo + hi) >> 1, x = iv[mid];
-      if (t < x[0]) hi = mid - 1; else if (t >= x[1]) lo = mid + 1; else return {r: x[2], s: 'model'};
+      if (t < x[0]) hi = mid - 1; else if (t >= x[1]) lo = mid + 1; else return {r: x[2], s: 'model', f: x[2] > 0 ? snowAt(t, src) : 0};
     }
   }
-  return {r: null, s: null};
+  return {r: null, s: null, f: 0};
 }
 function buildSamples(src, now) {
   const out = [], t0 = Math.floor(now / STEP) * STEP;
-  for (let i = 0; i <= 24 * 12; i++) { const t = t0 + i * STEP; const x = rateAt(Math.max(t, now), src); out.push({t, r: x.r, s: x.s}); }
+  for (let i = 0; i <= 24 * 12; i++) { const t = t0 + i * STEP; const x = rateAt(Math.max(t, now), src); out.push({t, r: x.r, s: x.s, f: x.f}); }
   return out;
 }
 function episodes(samples, thr) {
@@ -461,8 +476,9 @@ function episodes(samples, thr) {
   samples.forEach((p, i) => {
     const wet = p.r != null && p.r >= thr;
     if (wet) {
-      if (!cur) cur = {start: p.t, i0: i, peak: 0, end: null};
+      if (!cur) cur = {start: p.t, i0: i, peak: 0, end: null, rw: 0, fw: 0};
       cur.peak = Math.max(cur.peak, p.r); dry = 0; cur.last = p.t;
+      cur.rw += p.r; cur.fw += p.r * (p.f || 0); cur.f = cur.fw / cur.rw;
     } else if (cur) {
       dry++;
       if (dry >= 2) { cur.end = cur.last + STEP; eps.push(cur); cur = null; dry = 0; }
@@ -498,14 +514,14 @@ function headline(samples, now) {
       const nx = eps[1];
       if (nx && nx.start - now < 4 * HOUR) sub += ', vuelve hacia ' + laLas(round5(nx.start));
     } else sub = 'sin pausa en las próximas horas';
-    return [word(first.peak), 'ahora', sub];
+    return [word(first.peak, first.f), 'ahora', sub];
   }
   if (first) {
     const st = round5(first.start);
     const r = rel(st, now);
     const dur = first.end ? 'dura ' + hoursTxt((first.end - first.start) / MIN) : '';
-    if (r) return [word(first.peak), r, 'empieza hacia ' + laLas(st) + (dur ? ', ' + dur : '')];
-    return [word(first.peak), (sameDay(st, now) ? '' : 'mañana ') + 'hacia ' + laLas(st), dur ? dur.charAt(0).toUpperCase() + dur.slice(1) : ''];
+    if (r) return [word(first.peak, first.f), r, 'empieza hacia ' + laLas(st) + (dur ? ', ' + dur : '')];
+    return [word(first.peak, first.f), (sameDay(st, now) ? '' : 'mañana ') + 'hacia ' + laLas(st), dur ? dur.charAt(0).toUpperCase() + dur.slice(1) : ''];
   }
   const hrs = Math.round((horizon - now) / HOUR);
   return ['Sin lluvia', hrs >= 23 ? 'las próximas 24 horas' : 'las próximas ' + hrs + ' horas', 'ni una gota a la vista'];
@@ -513,7 +529,7 @@ function headline(samples, now) {
 
 
 /* ---------- drawing helpers ---------- */
-const INK = '#1B1A1F', RAIN = '#58A4EC', RAIN_D = '#2F78CF';
+const INK = '#1B1A1F', RAIN = '#58A4EC', RAIN_D = '#2F78CF', ICE = '#DDF0FF', ICE_D = '#8DBDEA';
 const DPR = () => Math.min(window.devicePixelRatio || 1, 3);
 function fit(c) {
   const r = c.getBoundingClientRect(), d = DPR();
@@ -538,6 +554,18 @@ function cartoonDrop(ctx, x, y, s, lw) {
   ctx.fillStyle = RAIN; ctx.fill();
   ctx.lineWidth = lw || 2; ctx.strokeStyle = INK; ctx.lineJoin = 'round'; ctx.stroke();
   ctx.beginPath(); ctx.arc(x - s * .35, y - s * .05, s * .28, 0, 7); ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.fill();
+}
+function cartoonFlake(ctx, x, y, s, lw) {
+  ctx.lineCap = 'round';
+  for (const [col, wd] of [[INK, (lw || 1.6) + 2.2], ['#FFFFFF', lw || 1.6]]) {
+    ctx.strokeStyle = col; ctx.lineWidth = wd; ctx.beginPath();
+    for (let i = 0; i < 3; i++) {
+      const a = i * Math.PI / 3 + Math.PI / 2, dx = Math.cos(a) * s, dy = Math.sin(a) * s;
+      ctx.moveTo(x - dx, y - dy); ctx.lineTo(x + dx, y + dy);
+      for (const k of [-1, 1]) { const bx = x + dx * .55 * k, by = y + dy * .55 * k, b = s * .35; ctx.moveTo(bx, by); ctx.lineTo(bx + Math.cos(a + 2.4) * b * k, by + Math.sin(a + 2.4) * b * k); ctx.moveTo(bx, by); ctx.lineTo(bx + Math.cos(a - 2.4) * b * k, by + Math.sin(a - 2.4) * b * k); }
+    }
+    ctx.stroke();
+  }
 }
 const FONT = w => w + ' ' + getComputedStyle(document.body).fontFamily;
 
@@ -771,9 +799,9 @@ function columnsFor(src, now, view) {
   const span = v[0] * HOUR, step = v[1] * MIN;
   const cols = [];
   for (let t = now; t < now + span - 1; t += step) {
-    let r = null;
-    for (let u = t; u < t + step; u += STEP) { const x = rateAt(u, src).r; if (x != null) r = Math.max(r == null ? 0 : r, x); }
-    cols.push({t, r});
+    let r = null, rw = 0, fw = 0;
+    for (let u = t; u < t + step; u += STEP) { const x = rateAt(u, src); if (x.r != null) { r = Math.max(r == null ? 0 : r, x.r); rw += x.r; fw += x.r * (x.f || 0); } }
+    cols.push({t, r, f: rw > 0 ? fw / rw : 0});
   }
   return {cols, span, step};
 }
@@ -796,7 +824,7 @@ function drawChart(src, now, samples) {
   let cur = null;
   cols.forEach((p, i) => {
     const wet = p.r != null && p.r >= 0.05;
-    if (wet) { if (!cur) cur = {i0: i, i1: i, peak: 0, pi: i}; cur.i1 = i; if (p.r > cur.peak) { cur.peak = p.r; cur.pi = i; } }
+    if (wet) { if (!cur) cur = {i0: i, i1: i, peak: 0, pi: i, rw: 0, fw: 0}; cur.i1 = i; cur.rw += p.r; cur.fw += p.r * p.f; cur.f = cur.fw / cur.rw; if (p.r > cur.peak) { cur.peak = p.r; cur.pi = i; } }
     else if (cur) { runs.push(cur); cur = null; }
   });
   if (cur) runs.push(cur);
@@ -818,10 +846,11 @@ function drawChart(src, now, samples) {
     }
     path.lineTo(xb, axisY);
     path.closePath();
-    ctx.fillStyle = RAIN; ctx.fill(path);
+    const icy = run.f >= 0.5;
+    ctx.fillStyle = icy ? ICE : RAIN; ctx.fill(path);
     // shading on the right side, comic style hatching
     ctx.save(); ctx.clip(path);
-    ctx.strokeStyle = RAIN_D; ctx.lineWidth = 1.3; ctx.globalAlpha = .55;
+    ctx.strokeStyle = icy ? ICE_D : RAIN_D; ctx.lineWidth = 1.3; ctx.globalAlpha = .55;
     ctx.beginPath();
     const hx = xb - Math.min(16, (xb - xa) * .35);
     for (let y = axisY - 20; y < bot; y += 5) { ctx.moveTo(hx, y + 10); ctx.lineTo(xb + 4, y); }
@@ -835,8 +864,13 @@ function drawChart(src, now, samples) {
     }
     // drips under the deepest point
     const pk = P[run.pi - run.i0], s = 3 + depthF(run.peak) * 3.5;
-    cartoonDrop(ctx, pk[0], pk[1] + s * 1.7 + 7, s, 1.8);
-    if (run.peak >= 2.5) cartoonDrop(ctx, pk[0] + (hash(run.i0, 2, 3) - .5) * 6, pk[1] + s * 4.6 + 12, s * .75, 1.6);
+    if (icy) {
+      cartoonFlake(ctx, pk[0], pk[1] + s + 9, s * 1.3, 1.5);
+      if (run.peak >= 1) cartoonFlake(ctx, pk[0] + (hash(run.i0, 2, 3) - .5) * 8, pk[1] + s * 3.6 + 14, s, 1.3);
+    } else {
+      cartoonDrop(ctx, pk[0], pk[1] + s * 1.7 + 7, s, 1.8);
+      if (run.peak >= 2.5) cartoonDrop(ctx, pk[0] + (hash(run.i0, 2, 3) - .5) * 6, pk[1] + s * 4.6 + 12, s * .75, 1.6);
+    }
   });
 
   // timeline
@@ -890,8 +924,8 @@ function drawChart(src, now, samples) {
     });
     // onomatopoeia next to the biggest blob
     const big = runs.reduce((a, b) => b.peak > a.peak ? b : a);
-    const word2 = big.peak < 1 ? 'plic' : big.peak < 4 ? 'PLOC!' : 'SPLASH!';
-    ctx.font = (big.peak < 1 ? '22px ' : '28px ') + '"Bangers", Impact, sans-serif';
+    const word2 = big.f >= 0.5 ? '¡BRRR!' : big.peak < 1 ? 'plic' : big.peak < 4 ? 'PLOC!' : 'SPLASH!';
+    ctx.font = (big.peak < 1 && big.f < 0.5 ? '22px ' : '28px ') + '"Bangers", Impact, sans-serif';
     const tw = ctx.measureText(word2).width;
     const bx0 = x0 + big.i0 * colW, bx1 = x0 + (big.i1 + 1) * colW;
     const ty = axisY + Math.min(dOf(big.peak) * .55 + 18, maxD);
@@ -922,16 +956,17 @@ function drawChart(src, now, samples) {
 function dayStats(src, t0) {
   const t1 = new Date(t0); t1.setDate(t1.getDate() + 1);
   const end = t1.getTime();
-  let sum = 0, any = false; const wetHours = new Set();
+  let sum = 0, any = false, fw = 0; const wetHours = new Set();
   for (let t = t0; t < end; t += 15 * MIN) {
-    const r = rateAt(t, src).r;
+    const x = rateAt(t, src), r = x.r;
     if (r == null) continue;
-    any = true; sum += r * 0.25;
+    any = true; sum += r * 0.25; fw += r * 0.25 * (x.f || 0);
     if (r >= 0.1) wetHours.add(Math.floor((t - t0) / HOUR));
   }
   const rec = src.model && src.model.daily ? src.model.daily.find(d => sameDay(d.t, t0)) : null;
-  if (rec && rec.sum != null) return {sum: rec.sum, hours: rec.hours != null ? Math.round(rec.hours) : wetHours.size, prob: rec.prob};
-  return any ? {sum, hours: wetHours.size, prob: rec ? rec.prob : null} : null;
+  if (rec && rec.sum != null) return {sum: rec.sum, hours: rec.hours != null ? Math.round(rec.hours) : wetHours.size, prob: rec.prob,
+    f: rec.snow != null ? (rec.sum > 0 ? Math.min(1, (rec.snow / 0.7) / rec.sum) : 0) : (sum > 0 ? fw / sum : 0)};
+  return any ? {sum, hours: wetHours.size, prob: rec ? rec.prob : null, f: sum > 0 ? fw / sum : 0} : null;
 }
 function sunIcon(ctx, x, y, r) {
   ctx.strokeStyle = INK; ctx.lineWidth = 1.8; ctx.fillStyle = '#FFB627';
@@ -981,14 +1016,16 @@ function drawWeek(src, now, ctx, w, h, n) {
       p.quadraticCurveTo(xa, yb, cx, yb + bw * .25);
       p.quadraticCurveTo(xb, yb, xb, yb - bw * .55);
       p.lineTo(xb, axisY); p.closePath();
-      ctx.fillStyle = RAIN; ctx.fill(p);
-      ctx.save(); ctx.clip(p); ctx.strokeStyle = RAIN_D; ctx.lineWidth = 1.3; ctx.globalAlpha = .55; ctx.beginPath();
+      const icy = st.f >= 0.5;
+      ctx.fillStyle = icy ? ICE : RAIN; ctx.fill(p);
+      ctx.save(); ctx.clip(p); ctx.strokeStyle = icy ? ICE_D : RAIN_D; ctx.lineWidth = 1.3; ctx.globalAlpha = .55; ctx.beginPath();
       for (let y = axisY - 20; y < yb + 20; y += 5) { ctx.moveTo(xb - bw * .32, y + 10); ctx.lineTo(xb + 4, y); }
       ctx.stroke(); ctx.restore();
       ctx.strokeStyle = INK; ctx.lineWidth = 2.4; ctx.lineJoin = 'round'; ctx.stroke(p);
       if (depth > 30) { ctx.strokeStyle = 'rgba(255,255,255,.9)'; ctx.lineWidth = 3; ctx.lineCap = 'round'; ctx.beginPath(); ctx.moveTo(xa + 5, axisY + 7); ctx.lineTo(xa + 5, axisY + depth * .5); ctx.stroke(); }
       const s = (big ? 2.2 : 3) + clamp(st.sum / 15, 0, 1) * (big ? 2 : 3);
-      cartoonDrop(ctx, cx, yb + bw * .25 + s * 1.7 + 6, s, big ? 1.4 : 1.7);
+      if (icy) cartoonFlake(ctx, cx, yb + bw * .25 + s + 8, s * 1.3, big ? 1.2 : 1.5);
+      else cartoonDrop(ctx, cx, yb + bw * .25 + s * 1.7 + 6, s, big ? 1.4 : 1.7);
       textY = yb + bw * .25 + s * 3.2 + (big ? 18 : 22);
       ctx.fillStyle = INK; ctx.font = FONT(big ? '700 12px' : '700 13px');
       ctx.fillText(big ? num(st.sum) : num(st.sum) + ' mm', cx, textY);
@@ -999,7 +1036,7 @@ function drawWeek(src, now, ctx, w, h, n) {
     }
     if (big) return;
     ctx.fillStyle = '#6F6553'; ctx.font = FONT('700 11px');
-    const extra = [st.sum >= 0.1 && st.hours ? st.hours + 'h' : '', st.prob != null ? st.prob + '%' : ''].filter(Boolean).join(' · ');
+    const extra = [st.sum >= 0.1 && st.f >= 0.5 ? 'nieve' : st.sum >= 0.1 && st.f >= 0.25 ? 'aguan.' : st.sum >= 0.1 && st.hours ? st.hours + 'h' : '', st.prob != null ? st.prob + '%' : ''].filter(Boolean).join(' · ');
     if (extra) ctx.fillText(extra, cx, textY + 16);
   });
   if (!known) {
@@ -1010,9 +1047,9 @@ function drawWeek(src, now, ctx, w, h, n) {
 }
 
 /* ---------- cartoon rain falling from the cloud ---------- */
-let fxOn = false, fxRate = 0, drops = [], fxRaf = 0, fxLast = 0;
-function setFx(rate) {
-  fxRate = rate;
+let fxOn = false, fxRate = 0, fxSnow = false, drops = [], fxRaf = 0, fxLast = 0;
+function setFx(rate, snow) {
+  fxRate = rate; if (!!snow !== fxSnow) drops = []; fxSnow = !!snow;
   const want = rate >= 0.1 && !document.hidden;
   if (want && !fxOn) { fxOn = true; fxLast = 0; fxRaf = requestAnimationFrame(fxLoop); }
   if (!want && fxOn) { fxOn = false; cancelAnimationFrame(fxRaf); const {ctx, w, h} = fit($('#fx')); ctx.clearRect(0, 0, w, h); drops = []; }
@@ -1035,14 +1072,15 @@ function fxLoop(ts) {
   ctx.clearRect(0, 0, w, h);
   const ground = h * (318 / 360);
   for (const d of drops) {
-    d.y += d.v;
+    d.y += fxSnow ? d.v * .38 : d.v;
+    if (fxSnow) d.x += Math.sin((d.y + d.s * 40) / 18) * .6;
     if (d.y > ground) {
-      ctx.strokeStyle = INK; ctx.lineWidth = 1.4;
-      ctx.beginPath(); ctx.moveTo(d.x - 6, ground + 1); ctx.lineTo(d.x - 3, ground - 3); ctx.moveTo(d.x + 6, ground + 1); ctx.lineTo(d.x + 3, ground - 3); ctx.stroke();
+      if (!fxSnow) { ctx.strokeStyle = INK; ctx.lineWidth = 1.4;
+      ctx.beginPath(); ctx.moveTo(d.x - 6, ground + 1); ctx.lineTo(d.x - 3, ground - 3); ctx.moveTo(d.x + 6, ground + 1); ctx.lineTo(d.x + 3, ground - 3); ctx.stroke(); }
       d.y = d.all ? -10 - Math.random() * 60 : my + Math.random() * 10; d.x = d.all ? Math.random() * w : mx0 + Math.random() * mw;
       continue;
     }
-    cartoonDrop(ctx, d.x, d.y, d.s, 1.3);
+    if (fxSnow) cartoonFlake(ctx, d.x, d.y, d.s * 1.5, 1.2); else cartoonDrop(ctx, d.x, d.y, d.s, 1.3);
   }
 }
 
@@ -1070,10 +1108,11 @@ function render() {
   if (mood + day !== mascotKey) { mascotKey = mood + day; buildMascot(mood); }
   $('#sunWrap').classList.toggle('hide', !(mood === 'happy' || mood === 'calm'));
   const pow = $('#pow');
-  const pw = mood === 'furious' ? '¡SPLASH!' : mood === 'grumpy' ? 'PLIC! PLOC!' : '';
+  const snowing = wet && (samples[0].f || 0) >= 0.5;
+  const pw = snowing ? '¡BRRR!' : mood === 'furious' ? '¡SPLASH!' : mood === 'grumpy' ? 'PLIC! PLOC!' : '';
   if (pw) pow.textContent = pw;
   pow.classList.toggle('on', !!pw);
-  setFx(wet ? nowR : 0);
+  setFx(wet ? nowR : 0, snowing);
   [...$('#tabs').children].forEach(t => t.classList.toggle('on', t.dataset.v === S.view));
   renderStatus();
 }
@@ -1112,7 +1151,7 @@ function scrubAt(clientX) {
     ctx.setLineDash([]);
     const st = d.st, tip = $('#tip');
     const name = dayName(d.t, G.now), dn = name.charAt(0).toUpperCase() + name.slice(1);
-    tip.textContent = dn + ' · ' + (!st ? 'sin datos' : st.sum < 0.1 ? 'seco' : num(st.sum) + ' mm' + (st.hours ? ' en ' + st.hours + ' h' : '')) + (st && st.prob != null ? ', prob. ' + st.prob + '%' : '');
+    tip.textContent = dn + ' · ' + (!st ? 'sin datos' : st.sum < 0.1 ? 'seco' : (st.f >= 0.25 ? word(1, st.f).toLowerCase() + ', ' : '') + num(st.sum) + ' mm' + (st.hours ? ' en ' + st.hours + ' h' : '')) + (st && st.prob != null ? ', prob. ' + st.prob + '%' : '');
     tip.style.display = 'block';
     const tw = tip.offsetWidth;
     tip.style.left = clamp(G.x0 + (ci + .5) * G.colW - tw / 2, 4, w - tw - 4) + 'px';
@@ -1131,7 +1170,7 @@ function scrubAt(clientX) {
   ctx.beginPath(); ctx.arc(px, y, 6, 0, 7); ctx.fillStyle = '#FFD23F'; ctx.fill(); ctx.lineWidth = 2.4; ctx.stroke();
   const t = Math.max(G.now, col.t);
   const tip = $('#tip');
-  tip.textContent = (ci === 0 ? 'ahora' : hm(round5(t))) + ' · ' + (col.r == null ? 'sin datos' : col.r < 0.05 ? 'seco' : word(col.r).toLowerCase() + ', ' + num(col.r) + ' mm/h');
+  tip.textContent = (ci === 0 ? 'ahora' : hm(round5(t))) + ' · ' + (col.r == null ? 'sin datos' : col.r < 0.05 ? 'seco' : word(col.r, col.f).toLowerCase() + ', ' + num(col.r) + ' mm/h');
   tip.style.display = 'block';
   const tw = tip.offsetWidth;
   tip.style.left = clamp(px - tw / 2, 4, w - tw - 4) + 'px';
@@ -1172,7 +1211,9 @@ function startDemo() {
   const d0 = new Date(now); d0.setHours(0, 0, 0, 0);
   [2.4, 6.8, 0, 0.3, 14.5, 3.1, 0, 0, 1.2, 8.4, 4.0, 0, 0.6, 11.2, 2.2].forEach((sum, i) => { const d = new Date(d0); d.setDate(d0.getDate() + i); daily.push({t: d.getTime(), sum, hours: sum ? Math.max(1, Math.round(sum / 1.4)) : 0, prob: sum ? Math.min(95, 35 + Math.round(sum * 5)) : 5}); });
   for (let t = t0 + 26 * HOUR; t < now + 16 * 24 * HOUR; t += HOUR) iv.push([t, t + HOUR, 0]);
-  demo = {nc: {t0, v}, model: {iv, daily, model: 'Simulación'}, isDay: D ? D.isDay : null, place: D && D.place};
+  const snow = [[now + 15 * HOUR, now + 17 * HOUR, 1]];
+  daily[4].snow = daily[4].sum * 0.7; daily[10].snow = daily[10].sum * 0.5;
+  demo = {nc: {t0, v}, model: {iv, daily, snow, model: 'Simulación'}, isDay: D ? D.isDay : null, place: D && D.place};
   closeSheet();
   render();
 }
